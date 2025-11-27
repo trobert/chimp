@@ -5,6 +5,7 @@ import io.circe.*
 import io.circe.syntax.*
 import org.slf4j.LoggerFactory
 import sttp.apispec.circe.*
+import sttp.model.sse.ServerSentEvent
 import sttp.model.{Header, StatusCode}
 import sttp.monad.MonadError
 import sttp.monad.syntax.*
@@ -198,3 +199,20 @@ class McpHandler[F[_]](
     doHandleJsonRpc(request, headers).map: response =>
       logger.debug(s"Request: $request, response: ${response.statusCode}, body: ${response.body}")
       response.withNullsDroppedDeep
+
+  /** Handle a JSON-RPC request and return a stream of SSE events.
+    *
+    * For simple operations (initialize, tools/list), returns a single event. For tools/call, can return multiple events including progress
+    * notifications.
+    */
+  def handleStreamable[S](
+      streams: StreamsAsync[S, F, ServerSentEvent]
+  )(request: Json, headers: Seq[Header])(using MonadError[F]): streams.BinaryStream =
+    streams.async { emit =>
+      handleJsonRpc(request, headers).flatMap {
+        case McpResponse.JsonResponse(json) =>
+          emit(Right(Some(ServerSentEvent(data = Some(json.noSpaces), eventType = Some("message")))))
+            .flatMap(_ => emit(Right(None)))
+        case McpResponse.EmptyAcceptResponse => emit(Right(None))
+      }
+    }

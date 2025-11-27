@@ -4,13 +4,11 @@ package chimp
 //> using dep com.softwaremill.sttp.tapir::tapir-zio-http-server:1.11.33
 //> using dep ch.qos.logback::logback-classic:1.5.18
 
+import _root_.zio.*
+import _root_.zio.http.Server
 import io.circe.Codec
 import sttp.tapir.*
 import sttp.tapir.server.ziohttp.ZioHttpInterpreter
-import zio.RIO
-import zio.ZIO
-import zio.ZIOAppDefault
-import zio.http.Server
 
 case class ZioInput(a: Int, b: Int) derives Codec, Schema
 
