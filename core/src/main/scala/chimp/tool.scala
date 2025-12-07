@@ -1,9 +1,10 @@
 package chimp
 
-import sttp.tapir.Schema
-import io.circe.Decoder
+import chimp.protocol.ProgressToken
+import io.circe.{Decoder, Json}
 import sttp.model.Header
 import sttp.shared.Identity
+import sttp.tapir.Schema
 
 case class ToolAnnotations(
     title: Option[String] = None,
@@ -42,7 +43,7 @@ case class Tool[I](
     * should return either a tool execution error (`Left`), or a successful textual result (`Right`), using the F-effect.
     */
   def serverLogic[F[_]](logic: (I, Seq[Header]) => F[Either[String, String]]): ServerTool[I, F] =
-    ServerTool(name, description, inputSchema, inputDecoder, annotations, logic)
+    ServerTool(name, description, inputSchema, inputDecoder, annotations, (i, t, _) => logic(i, t))
 
   /** Combine the tool description with the server logic, that should be executed when the tool is invoked. The logic, given the input,
     * should return either a tool execution error (`Left`), or a successful textual result (`Right`).
@@ -50,7 +51,7 @@ case class Tool[I](
     * Same as [[serverLogic]], but using the identity "effect".
     */
   def handleWithHeaders(logic: (I, Seq[Header]) => Either[String, String]): ServerTool[I, Identity] =
-    ServerTool(name, description, inputSchema, inputDecoder, annotations, (i, t) => logic(i, t))
+    ServerTool(name, description, inputSchema, inputDecoder, annotations, (i, t, _) => logic(i, t))
 
   /** Combine the tool description with the server logic, that should be executed when the tool is invoked. The logic, given the input,
     * should return either a tool execution error (`Left`), or a successful textual result (`Right`).
@@ -60,6 +61,9 @@ case class Tool[I](
   def handle(logic: I => Either[String, String]): ServerTool[I, Identity] =
     handleWithHeaders((i, _) => logic(i))
 
+  def streamingServerLogic[F[_]](logic: (I, Seq[Header], Exchange[F]) => F[Either[String, String]]): ServerTool[I, F] =
+    ServerTool(name, description, inputSchema, inputDecoder, annotations, logic)
+
 /** A tool that can be executed by the MCP server. */
 case class ServerTool[I, F[_]](
     name: String,
@@ -67,5 +71,30 @@ case class ServerTool[I, F[_]](
     inputSchema: Schema[I],
     inputDecoder: Decoder[I],
     annotations: Option[ToolAnnotations],
-    logic: (I, Seq[Header]) => F[Either[String, String]]
+    logic: (I, Seq[Header], Exchange[F]) => F[Either[String, String]]
 )
+
+trait Exchange[F[_]]:
+  /** Send a progress notification to the client.
+    *
+    * @param progressToken
+    *   Token associated with the original request
+    * @param progress
+    *   Current progress amount (increases as work proceeds)
+    * @param total
+    *   Optional total items to process or progress needed
+    * @param message
+    *   Optional description of current progress status
+    */
+  def sendProgress(progressToken: ProgressToken, progress: Double, total: Option[Double] = None, message: Option[String] = None): F[Unit]
+
+  /** Send a logging message notification to the client.
+    *
+    * @param level
+    *   Severity level per RFC-5424: debug, info, notice, warning, error, critical, alert, emergency
+    * @param data
+    *   JSON-serializable log content (string, object, etc.)
+    * @param logger
+    *   Optional name identifying the logging source
+    */
+  def sendLog(level: String, data: Json, logger: Option[String] = None): F[Unit]

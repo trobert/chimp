@@ -364,12 +364,22 @@ final case class ResourceListChangedNotification(method: String = "notifications
 
 // --- Logging ---
 final case class LoggingMessageNotification(
-    method: String = "notifications/logging/message",
+    method: String = "notifications/message",
     params: LoggingMessageParams
 ) derives Codec
+
+/** Logging message params per MCP 2025-06-18 spec.
+  * @param level
+  *   Severity level per RFC-5424: debug, info, notice, warning, error, critical, alert, emergency
+  * @param logger
+  *   Optional name identifying the logging source
+  * @param data
+  *   JSON-serializable log content (string, object, etc.)
+  */
 final case class LoggingMessageParams(
     level: String,
-    message: String
+    data: Json,
+    logger: Option[String] = None
 ) derives Codec
 
 // --- Progress notification ---
@@ -377,9 +387,20 @@ final case class ProgressNotification(
     method: String = "notifications/progress",
     params: ProgressParams
 ) derives Codec
+
+/** Progress notification params per MCP 2025-06-18 spec.
+  * @param progressToken
+  *   Token associated with the original request
+  * @param progress
+  *   Current progress amount (increases as work proceeds)
+  * @param total
+  *   Optional total items to process or progress needed
+  * @param message
+  *   Optional description of current progress status
+  */
 final case class ProgressParams(
-    requestId: RequestId,
-    progressToken: Option[ProgressToken] = None,
-    message: Option[String] = None,
-    percent: Option[Double] = None
+    progressToken: ProgressToken,
+    progress: Double,
+    total: Option[Double] = None,
+    message: Option[String] = None
 ) derives Codec

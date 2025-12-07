@@ -88,7 +88,7 @@ class McpHandler[F[_]](
   /** Handles the 'tools/call' JSON-RPC method. Attempts to decode the tool name and arguments, then dispatches to the tool logic. Provides
     * detailed error messages for decode failures.
     */
-  private def handleToolsCall(params: Option[io.circe.Json], id: RequestId, headers: Seq[Header])(using
+  private def handleToolsCall(params: Option[io.circe.Json], id: RequestId, headers: Seq[Header], exchange: Exchange[F])(using
       MonadError[F]
   ): F[JSONRPCMessage] =
     // Extract tool name and arguments in a functional, idiomatic way
@@ -101,7 +101,7 @@ class McpHandler[F[_]](
             def inputSnippet = args.noSpaces.take(200) // for error reporting
             // Use Circe's Decoder for argument decoding
             tool.inputDecoder.decodeJson(args) match
-              case Right(decodedInput) => handleDecodedInput(tool, decodedInput, id, headers)
+              case Right(decodedInput) => handleDecodedInput(tool, decodedInput, id, headers, exchange)
               case Left(decodingError) =>
                 protocolError(
                   id,
@@ -115,11 +115,11 @@ class McpHandler[F[_]](
         protocolError(id, JSONRPCErrorCodes.InvalidParams.code, "Missing tool name").unit
 
   /** Handles a successfully decoded tool input, dispatching to the tool's logic. */
-  private def handleDecodedInput[T](tool: ServerTool[T, F], decodedInput: T, id: RequestId, headers: Seq[Header])(using
-      MonadError[F]
+  private def handleDecodedInput[T](tool: ServerTool[T, F], decodedInput: T, id: RequestId, headers: Seq[Header], exchange: Exchange[F])(
+      using MonadError[F]
   ): F[JSONRPCMessage] =
     tool
-      .logic(decodedInput, headers)
+      .logic(decodedInput, headers, exchange)
       .map:
         case Right(result) =>
           val callResult = ToolCallResult(
@@ -135,7 +135,7 @@ class McpHandler[F[_]](
           JSONRPCMessage.Response(id = id, result = callResult.asJson)
 
   /** Handles a JSON-RPC request, dispatching to the appropriate handler. Logs requests and responses. */
-  private def doHandleJsonRpc(request: Json, headers: Seq[Header])(using MonadError[F]): F[McpResponse] =
+  private def doHandleJsonRpc(request: Json, headers: Seq[Header], exchange: Exchange[F])(using MonadError[F]): F[McpResponse] =
     request.as[JSONRPCMessage] match
       case Left(err) =>
         val errorResponse = protocolError(RequestId("null"), JSONRPCErrorCodes.ParseError.code, s"Parse error: ${err.message}")
@@ -146,7 +146,7 @@ class McpHandler[F[_]](
             val response = handleToolsList(id)
             McpResponse.JsonResponse((response: JSONRPCMessage).asJson).unit
           case "tools/call" =>
-            handleToolsCall(params, id, headers).map { response =>
+            handleToolsCall(params, id, headers, exchange).map { response =>
               McpResponse.JsonResponse((response: JSONRPCMessage).asJson)
             }
           case "initialize" =>
@@ -165,7 +165,7 @@ class McpHandler[F[_]](
                 case JSONRPCMessage.Notification(_, _, _) =>
                   processBatch(tail, acc) // skip notifications
                 case _ =>
-                  doHandleJsonRpc((head: JSONRPCMessage).asJson, headers).flatMap { resp =>
+                  doHandleJsonRpc((head: JSONRPCMessage).asJson, headers, exchange).flatMap { resp =>
                     resp match
                       case McpResponse.JsonResponse(json) =>
                         val msg = json
@@ -177,6 +177,7 @@ class McpHandler[F[_]](
                       case McpResponse.EmptyAcceptResponse =>
                         processBatch(tail, acc) // skip notifications in batch
                   }
+
         processBatch(requests, Nil).map { responses =>
           // Per JSON-RPC spec, notifications (no id) should not be included in the response
           val filtered = responses.collect {
@@ -195,10 +196,17 @@ class McpHandler[F[_]](
         McpResponse.JsonResponse((errorResponse: JSONRPCMessage).asJson).unit
   end doHandleJsonRpc
 
-  def handleJsonRpc(request: Json, headers: Seq[Header])(using MonadError[F]): F[McpResponse] =
-    doHandleJsonRpc(request, headers).map: response =>
+  private def handleJsonRpc(request: Json, headers: Seq[Header], exchange: Exchange[F])(using MonadError[F]): F[McpResponse] =
+    doHandleJsonRpc(request, headers, exchange).map: response =>
       logger.debug(s"Request: $request, response: ${response.statusCode}, body: ${response.body}")
       response.withNullsDroppedDeep
+
+  def handleJsonRpc(request: Json, headers: Seq[Header])(using MonadError[F]): F[McpResponse] =
+    val exchange = new ExchangeHandler:
+      def sendMessage(message: JSONRPCMessage): F[Unit] =
+        MonadError[F].error(new UnsupportedOperationException("Server initiated message are not supported in non-streaming mode"))
+
+    handleJsonRpc(request, headers, exchange)
 
   /** Handle a JSON-RPC request and return a stream of SSE events.
     *
@@ -207,12 +215,27 @@ class McpHandler[F[_]](
     */
   def handleStreamable[S](
       streams: StreamsAsync[S, F, ServerSentEvent]
-  )(request: Json, headers: Seq[Header])(using MonadError[F]): streams.BinaryStream =
-    streams.async { emit =>
-      handleJsonRpc(request, headers).flatMap {
+  )(request: Json, headers: Seq[Header])(using
+      MonadError[F]
+  ): streams.BinaryStream =
+    streams.async: emit =>
+      val exchange = new ExchangeHandler:
+        def sendMessage(message: JSONRPCMessage): F[Unit] =
+          emit(Right(Some(ServerSentEvent(data = Some(message.asJson.noSpaces), eventType = Some("message")))))
+
+      handleJsonRpc(request, headers, exchange).flatMap:
         case McpResponse.JsonResponse(json) =>
           emit(Right(Some(ServerSentEvent(data = Some(json.noSpaces), eventType = Some("message")))))
             .flatMap(_ => emit(Right(None)))
         case McpResponse.EmptyAcceptResponse => emit(Right(None))
-      }
-    }
+
+  private abstract class ExchangeHandler extends Exchange[F]:
+    def sendMessage(message: JSONRPCMessage): F[Unit]
+
+    override def sendProgress(progressToken: ProgressToken, progress: Double, total: Option[Double], message: Option[String]): F[Unit] =
+      val params = ProgressParams(progressToken = progressToken, progress = progress, total = total, message = message)
+      sendMessage(JSONRPCMessage.Notification(method = "notifications/progress", params = Some(params.asJson)))
+
+    override def sendLog(level: String, data: Json, logger: Option[String]): F[Unit] =
+      val params = LoggingMessageParams(level = level, data = data, logger = logger)
+      sendMessage(JSONRPCMessage.Notification(method = "notifications/message", params = Some(params.asJson)))
