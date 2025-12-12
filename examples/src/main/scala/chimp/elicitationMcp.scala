@@ -66,18 +66,22 @@ object ElicitationMain extends ZIOAppDefault:
     )
 
     // Request user input via elicitation
-    exchange.createElicitation("Please provide your name:", schema).map { result =>
-      result.action match
-        case ElicitationAction.accept =>
-          val name = result.content
-            .flatMap(_.hcursor.downField("name").as[String].toOption)
-            .getOrElse("stranger")
-          Right(s"Hello, $name! Nice to meet you.")
-        case ElicitationAction.decline =>
-          Right("You declined to provide your name. Hello, mysterious stranger!")
-        case ElicitationAction.cancel =>
-          Left("Greeting cancelled by user.")
-    }
+    exchange
+      .createElicitation("Please provide your name:", schema)
+      .fold(
+        failure => Left(s"Elicitation failed: ${failure.getMessage}"),
+        result =>
+          result.action match
+            case ElicitationAction.accept =>
+              val name = result.content
+                .flatMap(_.hcursor.downField("name").as[String].toOption)
+                .getOrElse("stranger")
+              Right(s"Hello, $name! Nice to meet you.")
+            case ElicitationAction.decline =>
+              Right("You declined to provide your name. Hello, mysterious stranger!")
+            case ElicitationAction.cancel =>
+              Left("Greeting cancelled by user.")
+      )
 
   // Use the elicitation-enabled endpoint
   val mcpServerEndpoint = streamableMcpEndpoint(ZioStreamsAsync)(

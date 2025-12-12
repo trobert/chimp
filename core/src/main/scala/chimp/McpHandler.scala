@@ -13,6 +13,15 @@ import sttp.tapir.docs.apispec.schema.TapirSchemaToJsonSchema
 
 import java.util.concurrent.atomic.AtomicLong
 
+/** Exception thrown when the client does not support elicitation.
+  *
+  * @param code
+  *   The JSON-RPC error code from the client
+  * @param message
+  *   The error message from the client
+  */
+case class ElicitationException(code: Int, message: String) extends Exception(s"Elicitation request failed (code=$code): $message")
+
 /** Represents different types of HTTP responses for JSON-RPC requests */
 enum McpResponse:
   /** Response with JSON body (for requests and errors) */
@@ -152,9 +161,14 @@ class McpHandler[F[_]](
             val response = handleToolsList(id)
             McpResponse.JsonResponse((response: JSONRPCMessage).asJson).unit
           case "tools/call" =>
-            handleToolsCall(params, id, headers, exchange).map { response =>
-              McpResponse.JsonResponse((response: JSONRPCMessage).asJson)
-            }
+            handleToolsCall(params, id, headers, exchange)
+              .map { response =>
+                McpResponse.JsonResponse((response: JSONRPCMessage).asJson)
+              }
+              .handleError { ex =>
+                val errorResponse = protocolError(id, JSONRPCErrorCodes.InternalError.code, s"Internal error: ${ex.getMessage}")
+                McpResponse.JsonResponse((errorResponse: JSONRPCMessage).asJson).unit
+              }
           case "initialize" =>
             val response = handleInitialize(id)
             McpResponse.JsonResponse((response: JSONRPCMessage).asJson).unit
@@ -224,30 +238,48 @@ class McpHandler[F[_]](
   )(request: Json, headers: Seq[Header])(using
       MonadError[F]
   ): streams.BinaryStream =
-    // Check if this is an elicitation response (JSON-RPC Response with result containing "action")
-    val isElicitationResponse = for
+    // Check if this is an elicitation response or error from the client
+    // Right = successful elicitation response, Left = error (client doesn't support elicitation)
+    val elicitationResponseOrError: Option[Either[(RequestId, Int, String), (RequestId, ElicitationResult)]] = for
       obj <- request.asObject
-      // JSON-RPC Response has "id" and "result", no "method"
       id <- obj("id").flatMap(_.as[RequestId].toOption)
-      result <- obj("result")
-      // Check if result has the elicitation response structure
-      resultObj <- result.asObject
-      actionStr <- resultObj("action").flatMap(_.asString)
-      action <- actionStr match
-        case "accept"  => Some(ElicitationAction.accept)
-        case "decline" => Some(ElicitationAction.decline)
-        case "cancel"  => Some(ElicitationAction.cancel)
-        case _         => None
-    yield (id, ElicitationResult(action, resultObj("content")))
+      response <- obj("error") match
+        // Check for JSON-RPC Error first (client doesn't support elicitation)
+        case Some(error) =>
+          for
+            errorObj <- error.asObject
+            code <- errorObj("code").flatMap(_.as[Int].toOption)
+            message <- errorObj("message").flatMap(_.asString)
+          yield Left((id, code, message))
+        case None =>
+          // Check for JSON-RPC Response with result - elicitation response
+          for
+            result <- obj("result")
+            resultObj <- result.asObject
+            actionStr <- resultObj("action").flatMap(_.asString)
+            action <- actionStr match
+              case "accept"  => Some(ElicitationAction.accept)
+              case "decline" => Some(ElicitationAction.decline)
+              case "cancel"  => Some(ElicitationAction.cancel)
+              case _         => None
+          yield Right((id, ElicitationResult(action, resultObj("content"))))
+    yield response
 
-    isElicitationResponse match
-      case Some((id, result)) =>
+    elicitationResponseOrError match
+      case Some(Right((id, result))) =>
         // Handle elicitation response - complete the pending request
         streams.async: emit =>
           MonadError[F]
             .eval(elicitationStore.complete(id, result))
             .flatMap: _ =>
               emit(Right(None)) // Return empty stream - the response completes the pending elicitation
+      case Some(Left((id, code, message))) =>
+        // Handle error response - fail the pending elicitation (e.g., client doesn't support elicitation)
+        streams.async: emit =>
+          MonadError[F]
+            .eval(elicitationStore.cancel(id, ElicitationException(code, message)))
+            .flatMap: _ =>
+              emit(Right(None)) // Return empty stream
       case None =>
         streams.async: emit =>
           val exchange = new ExchangeHandler:
