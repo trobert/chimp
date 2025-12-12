@@ -1,8 +1,9 @@
 package chimp
 
-import chimp.protocol.ProgressToken
+import chimp.protocol.{ElicitationResult, ElicitationSchema, ProgressToken}
 import io.circe.{Decoder, Json}
 import sttp.model.Header
+import sttp.monad.MonadAsyncError
 import sttp.shared.Identity
 import sttp.tapir.Schema
 
@@ -98,3 +99,17 @@ trait Exchange[F[_]]:
     *   Optional name identifying the logging source
     */
   def sendLog(level: String, data: Json, logger: Option[String] = None): F[Unit]
+
+  /** Request user input via elicitation.
+    *
+    * Sends an `elicitation/create` request to the client and waits for the response. The client will display a form based on the schema and
+    * return the user's response.
+    *
+    * @param message
+    *   Descriptive prompt for the user
+    * @param schema
+    *   JSON Schema defining the expected response structure
+    * @return
+    *   The user's response (accept with content, decline, or cancel)
+    */
+  def createElicitation(message: String, schema: ElicitationSchema)(using MonadAsyncError[F]): F[ElicitationResult]

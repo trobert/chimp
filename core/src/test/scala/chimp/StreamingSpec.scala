@@ -37,7 +37,7 @@ class StreamingSpec extends AnyFlatSpec with Matchers:
       "method" -> Json.fromString("initialize"),
       "id" -> Json.fromString("init-1"),
       "params" -> Json.obj(
-        "protocolVersion" -> Json.fromString("2025-03-26"),
+        "protocolVersion" -> Json.fromString("2025-06-18"),
         "capabilities" -> Json.obj(),
         "clientInfo" -> Json.obj(
           "name" -> Json.fromString("test"),
@@ -63,4 +63,4 @@ class StreamingSpec extends AnyFlatSpec with Matchers:
     val dataLine = responseStr.split("\n").find(_.startsWith("data:")).get
     val jsonStr = dataLine.stripPrefix("data:").trim
     val json = parse(jsonStr).getOrElse(fail("Invalid JSON"))
-    json.hcursor.downField("result").downField("protocolVersion").as[String] shouldBe Right("2025-03-26")
+    json.hcursor.downField("result").downField("protocolVersion").as[String] shouldBe Right("2025-06-18")

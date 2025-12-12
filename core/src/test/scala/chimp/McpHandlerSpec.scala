@@ -74,7 +74,7 @@ class McpHandlerSpec extends AnyFlatSpec with Matchers:
     resp match
       case Response(_, _, result) =>
         val resultObj = result.as[InitializeResult].getOrElse(fail("Failed to decode result"))
-        resultObj.protocolVersion shouldBe "2025-03-26"
+        resultObj.protocolVersion shouldBe "2025-06-18"
         resultObj.serverInfo.name should include("Chimp MCP server")
       case _ => fail("Expected Response")
 

@@ -404,3 +404,57 @@ final case class ProgressParams(
     total: Option[Double] = None,
     message: Option[String] = None
 ) derives Codec
+
+// --- Elicitation (server-initiated user input request) ---
+/** Request from server to client to gather user input. The client should display a form based on the requestedSchema and return the user's
+  * response.
+  */
+final case class ElicitationCreateParams(
+    message: String,
+    requestedSchema: ElicitationSchema
+) derives Codec
+
+/** Schema for elicitation request. Only flat objects with primitive properties are supported. */
+final case class ElicitationSchema(
+    `type`: String = "object",
+    properties: Map[String, ElicitationProperty],
+    required: Option[List[String]] = None
+) derives Codec
+
+/** A single property in an elicitation schema. Supports string, number, integer, boolean types. */
+final case class ElicitationProperty(
+    `type`: String,
+    description: Option[String] = None,
+    default: Option[Json] = None,
+    // String-specific
+    format: Option[String] = None,
+    minLength: Option[Int] = None,
+    maxLength: Option[Int] = None,
+    // Number/Integer-specific
+    minimum: Option[Double] = None,
+    maximum: Option[Double] = None,
+    // Enum support
+    `enum`: Option[List[String]] = None,
+    enumNames: Option[List[String]] = None
+) derives Codec
+
+/** Response from client for an elicitation request. */
+final case class ElicitationResult(
+    action: ElicitationAction,
+    content: Option[Json] = None
+) derives Codec
+
+/** User's action in response to an elicitation request. */
+enum ElicitationAction:
+  case accept // User submitted the form
+  case decline // User explicitly declined
+  case cancel // User dismissed the dialog
+
+object ElicitationAction:
+  given Encoder[ElicitationAction] = Encoder.encodeString.contramap(_.toString)
+  given Decoder[ElicitationAction] = Decoder.decodeString.emap {
+    case "accept"  => Right(ElicitationAction.accept)
+    case "decline" => Right(ElicitationAction.decline)
+    case "cancel"  => Right(ElicitationAction.cancel)
+    case other     => Left(s"Unknown elicitation action: $other")
+  }

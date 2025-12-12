@@ -7,9 +7,11 @@ import org.slf4j.LoggerFactory
 import sttp.apispec.circe.*
 import sttp.model.sse.ServerSentEvent
 import sttp.model.{Header, StatusCode}
-import sttp.monad.MonadError
 import sttp.monad.syntax.*
+import sttp.monad.{MonadAsyncError, MonadError}
 import sttp.tapir.docs.apispec.schema.TapirSchemaToJsonSchema
+
+import java.util.concurrent.atomic.AtomicLong
 
 /** Represents different types of HTTP responses for JSON-RPC requests */
 enum McpResponse:
@@ -50,8 +52,12 @@ class McpHandler[F[_]](
     showJsonSchemaMetadata: Boolean
 ):
   private val logger = LoggerFactory.getLogger(classOf[McpHandler[_]])
-  private val ProtocolVersion = "2025-03-26"
+  private val ProtocolVersion = "2025-06-18"
   private val toolsByName = tools.map(t => t.name -> t).toMap
+
+  // Counter for generating unique elicitation request IDs
+  private val elicitationIdCounter = new AtomicLong(0)
+  private val elicitationStore = new ElicitationStore[F]()
 
   /** Converts a ServerTool to its protocol definition. */
   private def toolToDefinition(tool: ServerTool[?, F]): ToolDefinition =
@@ -211,23 +217,48 @@ class McpHandler[F[_]](
   /** Handle a JSON-RPC request and return a stream of SSE events.
     *
     * For simple operations (initialize, tools/list), returns a single event. For tools/call, can return multiple events including progress
-    * notifications.
+    * notifications, or elicitation requests. This method also handles incoming elicitation responses from the client.
     */
   def handleStreamable[S](
       streams: StreamsAsync[S, F, ServerSentEvent]
   )(request: Json, headers: Seq[Header])(using
       MonadError[F]
   ): streams.BinaryStream =
-    streams.async: emit =>
-      val exchange = new ExchangeHandler:
-        def sendMessage(message: JSONRPCMessage): F[Unit] =
-          emit(Right(Some(ServerSentEvent(data = Some(message.asJson.noSpaces), eventType = Some("message")))))
+    // Check if this is an elicitation response (JSON-RPC Response with result containing "action")
+    val isElicitationResponse = for
+      obj <- request.asObject
+      // JSON-RPC Response has "id" and "result", no "method"
+      id <- obj("id").flatMap(_.as[RequestId].toOption)
+      result <- obj("result")
+      // Check if result has the elicitation response structure
+      resultObj <- result.asObject
+      actionStr <- resultObj("action").flatMap(_.asString)
+      action <- actionStr match
+        case "accept"  => Some(ElicitationAction.accept)
+        case "decline" => Some(ElicitationAction.decline)
+        case "cancel"  => Some(ElicitationAction.cancel)
+        case _         => None
+    yield (id, ElicitationResult(action, resultObj("content")))
 
-      handleJsonRpc(request, headers, exchange).flatMap:
-        case McpResponse.JsonResponse(json) =>
-          emit(Right(Some(ServerSentEvent(data = Some(json.noSpaces), eventType = Some("message")))))
-            .flatMap(_ => emit(Right(None)))
-        case McpResponse.EmptyAcceptResponse => emit(Right(None))
+    isElicitationResponse match
+      case Some((id, result)) =>
+        // Handle elicitation response - complete the pending request
+        streams.async: emit =>
+          MonadError[F]
+            .eval(elicitationStore.complete(id, result))
+            .flatMap: _ =>
+              emit(Right(None)) // Return empty stream - the response completes the pending elicitation
+      case None =>
+        streams.async: emit =>
+          val exchange = new ExchangeHandler:
+            def sendMessage(message: JSONRPCMessage): F[Unit] =
+              emit(Right(Some(ServerSentEvent(data = Some(message.asJson.deepDropNullValues.noSpaces), eventType = Some("message")))))
+
+          handleJsonRpc(request, headers, exchange).flatMap:
+            case McpResponse.JsonResponse(json) =>
+              emit(Right(Some(ServerSentEvent(data = Some(json.noSpaces), eventType = Some("message")))))
+                .flatMap(_ => emit(Right(None)))
+            case McpResponse.EmptyAcceptResponse => emit(Right(None))
 
   private abstract class ExchangeHandler extends Exchange[F]:
     def sendMessage(message: JSONRPCMessage): F[Unit]
@@ -239,3 +270,11 @@ class McpHandler[F[_]](
     override def sendLog(level: String, data: Json, logger: Option[String]): F[Unit] =
       val params = LoggingMessageParams(level = level, data = data, logger = logger)
       sendMessage(JSONRPCMessage.Notification(method = "notifications/message", params = Some(params.asJson)))
+
+    override def createElicitation(message: String, schema: ElicitationSchema)(using MonadAsyncError[F]): F[ElicitationResult] =
+      val elicitId = RequestId(s"elicit-${elicitationIdCounter.incrementAndGet()}")
+      val params = ElicitationCreateParams(message = message, requestedSchema = schema)
+      val request = JSONRPCMessage.Request(method = "elicitation/create", params = Some(params.asJson), id = elicitId)
+      // Send the elicitation request, then wait for the response
+      sendMessage(request).flatMap: _ =>
+        elicitationStore.register(elicitId)

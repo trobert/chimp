@@ -20,6 +20,6 @@ object ZioStreamsAsync extends ZioStreams with StreamsAsync[ZioStreams, Task, Se
           case Left(err)        => ZIO.succeed(cb.fail(err))
           case Right(None)      => ZIO.succeed(cb.end)
           case Right(Some(sse)) => ZIO.succeed(cb.single(sse))
-        }
+        }.fork
       }
     }
